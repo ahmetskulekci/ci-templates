@@ -15,6 +15,10 @@ on:
         description: Extra pip packages for tests, space separated
         type: string
         default: "pytest"
+      apt-packages:
+        description: Extra Ubuntu packages needed by tests, space separated
+        type: string
+        default: ""
       test-command:
         description: Test command ("" to skip tests)
         type: string
@@ -35,6 +39,16 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: ${{ inputs.python-version }}
+
+      - name: Install system packages
+        if: inputs.apt-packages != ''
+        env:
+          APT: ${{ inputs.apt-packages }}
+        run: |
+          set -euo pipefail
+          read -r -a pkgs <<< "$APT"
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "${pkgs[@]}"
 
       - name: Install
         env:
