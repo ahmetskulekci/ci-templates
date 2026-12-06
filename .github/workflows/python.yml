@@ -1,0 +1,75 @@
+# Reusable Python CI: dependency audit (report-only), lint (report-only), tests (blocking).
+name: python
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        type: string
+        default: "3.12"
+      requirements:
+        description: Requirements file ("" to skip install)
+        type: string
+        default: "requirements.txt"
+      extra-packages:
+        description: Extra pip packages for tests, space separated
+        type: string
+        default: "pytest"
+      test-command:
+        description: Test command ("" to skip tests)
+        type: string
+        default: "python -m pytest -q"
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install
+        env:
+          REQ: ${{ inputs.requirements }}
+          EXTRA: ${{ inputs.extra-packages }}
+        run: |
+          set -euo pipefail
+          python -m pip install --quiet --upgrade pip
+          if [ -n "$REQ" ] && [ -f "$REQ" ]; then python -m pip install --quiet -r "$REQ"; fi
+          read -r -a extra <<< "$EXTRA"
+          python -m pip install --quiet ruff pip-audit "${extra[@]}"
+
+      - name: Lint (ruff, report only)
+        run: |
+          {
+            echo "## Ruff"
+            echo '```'
+            ruff check . --output-format concise --exit-zero | tail -n 60
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Dependency audit (pip-audit, report only)
+        env:
+          REQ: ${{ inputs.requirements }}
+        run: |
+          [ -n "$REQ" ] && [ -f "$REQ" ] || exit 0
+          {
+            echo "## pip-audit"
+            echo '```'
+            pip-audit -r "$REQ" --progress-spinner off 2>&1 | tail -n 60 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Tests
+        if: inputs.test-command != ''
+        env:
+          CMD: ${{ inputs.test-command }}
+        run: bash -c "$CMD"

@@ -1,0 +1,187 @@
+# Reusable DevSecOps scan: secrets (blocking), dependencies/IaC and SAST (report-only).
+# Tools are downloaded from official releases with checksum verification;
+# every third-party action is pinned to a commit SHA.
+name: security
+
+on:
+  workflow_call:
+    inputs:
+      semgrep-config:
+        description: Semgrep rulesets, space separated
+        type: string
+        default: "p/default"
+      trivy-severity:
+        description: Severities Trivy reports
+        type: string
+        default: "MEDIUM,HIGH,CRITICAL"
+      trivy-fail-on:
+        description: Severities that fail the build ("" = report only)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+env:
+  GITLEAKS_VERSION: "8.30.1"
+  TRIVY_VERSION: "0.77.0"
+  SEMGREP_VERSION: "1.188.0"
+
+jobs:
+  gitleaks:
+    name: secrets (gitleaks)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          base="https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}"
+          tarball="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -fsSLO "$base/$tarball"
+          curl -fsSL "$base/gitleaks_${GITLEAKS_VERSION}_checksums.txt" | grep " ${tarball}\$" | sha256sum -c -
+          tar -xzf "$tarball" gitleaks
+          sudo mv gitleaks /usr/local/bin/
+
+      - name: Scan
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: |
+          set -uo pipefail
+          range=()
+          if [ -n "${BASE_SHA}" ]; then
+            range=("--log-opts=${BASE_SHA}..${HEAD_SHA}")
+          fi   # push / manual run: whole history
+          gitleaks git "${range[@]}" --redact --no-banner --exit-code 1 \
+            --report-format json --report-path gitleaks.json
+          status=$?
+          {
+            echo "## Gitleaks"
+            if [ "$status" -eq 0 ]; then
+              echo "No secrets found."
+            else
+              echo "**Secrets found** (values redacted). Rotate them; do not just allowlist."
+              echo
+              echo "| File | Line | Rule | Commit |"
+              echo "|---|---|---|---|"
+              jq -r '.[] | "| \(.File) | \(.StartLine) | \(.RuleID) | \(.Commit[0:8]) |"' gitleaks.json
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          exit "$status"
+
+  trivy:
+    name: dependencies & IaC (trivy)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install trivy
+        run: |
+          set -euo pipefail
+          base="https://github.com/aquasecurity/trivy/releases/download/v${TRIVY_VERSION}"
+          tarball="trivy_${TRIVY_VERSION}_Linux-64bit.tar.gz"
+          curl -fsSLO "$base/$tarball"
+          curl -fsSL "$base/trivy_${TRIVY_VERSION}_checksums.txt" | grep " ${tarball}\$" | sha256sum -c -
+          tar -xzf "$tarball" trivy
+          sudo mv trivy /usr/local/bin/
+
+      - name: Scan
+        env:
+          SEVERITY: ${{ inputs.trivy-severity }}
+          FAIL_ON: ${{ inputs.trivy-fail-on }}
+        run: |
+          set -euo pipefail
+          trivy fs . --scanners vuln,misconfig --severity "$SEVERITY" \
+            --format json --output trivy.json --exit-code 0 --quiet
+          trivy convert --format sarif --output trivy.sarif trivy.json
+          {
+            echo "## Trivy"
+            echo '```'
+            trivy convert --format table trivy.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -n "$FAIL_ON" ]; then
+            hits=$(jq --arg s "$FAIL_ON" '($s | split(",")) as $sev
+              | [.Results[]? | (.Vulnerabilities[]?, .Misconfigurations[]?)
+                 | select(.Severity as $x | $sev | index($x))] | length' trivy.json)
+            echo "Findings at ${FAIL_ON}: ${hits}"
+            [ "$hits" -eq 0 ]
+          fi
+
+      - name: Upload to code scanning (public repos only)
+        if: always() && github.event.repository.visibility == 'public' && hashFiles('trivy.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: trivy.sarif
+          category: trivy
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: trivy-report
+          path: trivy.json
+          retention-days: 14
+          if-no-files-found: ignore
+
+  semgrep:
+    name: SAST (semgrep)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install semgrep
+        run: python3 -m pip install --quiet --user "semgrep==${SEMGREP_VERSION}"
+
+      - name: Scan (report only)
+        env:
+          CONFIGS: ${{ inputs.semgrep-config }}
+        run: |
+          set -euo pipefail
+          args=()
+          for c in $CONFIGS; do args+=(--config "$c"); done
+          semgrep scan "${args[@]}" --metrics=off --quiet \
+            --json --output semgrep.json --sarif-output semgrep.sarif || true
+          {
+            echo "## Semgrep"
+            n=$(jq '.results | length' semgrep.json)
+            echo "Findings: **$n**"
+            if [ "$n" -gt 0 ]; then
+              echo
+              echo "| Severity | Rule | Location |"
+              echo "|---|---|---|"
+              jq -r '.results[:50][] | "| \(.extra.severity) | \(.check_id | split(".") | last) | \(.path):\(.start.line) |"' semgrep.json
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload to code scanning (public repos only)
+        if: always() && github.event.repository.visibility == 'public' && hashFiles('semgrep.sarif') != ''
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4.39.5
+        with:
+          sarif_file: semgrep.sarif
+          category: semgrep
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: semgrep-report
+          path: semgrep.json
+          retention-days: 14
+          if-no-files-found: ignore

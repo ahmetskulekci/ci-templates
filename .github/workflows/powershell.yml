@@ -1,0 +1,42 @@
+# Reusable PowerShell lint: PSScriptAnalyzer (report-only by default).
+name: powershell
+
+on:
+  workflow_call:
+    inputs:
+      fail-on-error:
+        description: Fail when PSScriptAnalyzer reports Error-severity findings
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  analyze:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: PSScriptAnalyzer
+        shell: pwsh
+        env:
+          FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+        run: |
+          Set-PSRepository PSGallery -InstallationPolicy Trusted
+          Install-Module PSScriptAnalyzer -RequiredVersion 1.25.0 -Scope CurrentUser -Force
+          $results = Invoke-ScriptAnalyzer -Path . -Recurse -Severity Error, Warning
+          $lines = @("## PSScriptAnalyzer", "", "Findings: **$($results.Count)**", "")
+          if ($results) {
+            $lines += "| Severity | Rule | Location |"
+            $lines += "|---|---|---|"
+            $lines += $results | Select-Object -First 60 | ForEach-Object {
+              "| $($_.Severity) | $($_.RuleName) | $($_.ScriptName):$($_.Line) |"
+            }
+          }
+          $lines | Out-File -Append -FilePath $env:GITHUB_STEP_SUMMARY
+          $errors = @($results | Where-Object Severity -eq 'Error').Count
+          if ($env:FAIL_ON_ERROR -eq 'true' -and $errors -gt 0) { exit 1 }
